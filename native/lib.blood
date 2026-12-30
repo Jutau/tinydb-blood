@@ -1,0 +1,312 @@
+namespace native
+
+pub struct Document { pub id: u64, pub data: std.json.Value }
+pub struct Table { pub docs: Vec<Document>, pub next_id: u64 }
+pub fn empty() -> Table { Table { docs: [], next_id: 1 } }
+pub fn insert(mut t: Table, data: std.json.Value) -> u64 {
+    let id = t.next_id;
+    t.next_id = id + 1;
+    t.docs.push(Document { id: id, data: data.clone() });
+    id
+}
+pub fn get(t: Table, id: u64) -> Option<std.json.Value> {
+    for d in t.docs { if d.id == id { return .Some(d.data.clone()) } }
+    .None
+}
+pub fn remove(mut t: Table, id: u64) -> bool {
+    let docs: Vec<Document> = [];
+    let found = false;
+    for d in t.docs { if d.id == id { found = true } else { docs.push(Document { id: d.id, data: d.data.clone() }) } }
+    t.docs = docs;
+    found
+}
+pub fn truncate(mut t: Table) { t.docs.clear(); t.next_id = 1 }
+pub fn replace(mut t: Table, id: u64, data: std.json.Value) -> bool {
+    for i in 0..t.docs.len() { if t.docs[i].id == id { t.docs[i].data = data.clone(); return true } }
+    false
+}
+pub fn encode(t: Table) -> std.json.Value {
+    let b = std.json.object();
+    for d in t.docs { b.push(std.text.show(d.id), d.data) }
+    b.finish()
+}
+test "crud" {
+    let t = empty();
+    let v = std.json.Value.from_u64(42);
+    assert insert(mut t, v) == 1;
+    assert get(t, 1).is_some();
+    assert replace(mut t, 1, v);
+    assert remove(mut t, 1);
+    assert get(t, 1).is_none();
+    truncate(mut t);
+    assert insert(mut t, v) == 1;
+    assert encode(t).encode() == "{\"1\":42}";
+}
+
+pub fn decode(v: std.json.Value) -> Table fails { std.Malformed, std.Overflow } {
+    let t = empty();
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let id = std.num.parse_u64(keys.get(i))?;
+                t.docs.push(Document { id: id, data: values.get(i).clone() });
+                if id >= t.next_id { t.next_id = id + 1 }
+            }
+        },
+        _ => fail std.Malformed { at: 0 },
+    }
+    t
+}
+pub fn merge(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let out = std.json.object();
+    match a { .Object { keys, values } => { for i in 0..keys.len() { if b.get_view(keys.get(i)).is_none() { out.push(keys.get(i), values.get(i)) } } }, _ => {} }
+    match b { .Object { keys, values } => { for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) } }, _ => {} }
+    out.finish()
+}
+pub fn update(mut t: Table, id: u64, fields: std.json.Value) -> bool {
+    for i in 0..t.docs.len() { if t.docs[i].id == id { t.docs[i].data = merge(t.docs[i].data, fields); return true } }
+    false
+}
+pub fn path_get(v: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let current = v.clone();
+    for key in path {
+        let next = try current.get(key);
+        match next { .Ok(x) => { current = x }, .Err(_) => { return .None } }
+    }
+    .Some(current)
+}
+pub fn search_eq(t: Table, path: Vec<str>, value: std.json.Value) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs { match path_get(d.data, path) { .Some(v) => { if v == value { ids.push(d.id) } }, .None => {} } }
+    ids
+}
+pub struct Database { pub tables: Map<str, Table> }
+pub fn database() -> Database { Database { tables: Map.new<str, Table>() } }
+pub fn load(text: str) -> Database fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let db = database();
+    let v = std.json.Value.parse(text)?;
+    match v { .Object { keys, values } => { for i in 0..keys.len() { db.tables.insert(keys.get(i).clone(), decode(values.get(i))?) } }, _ => fail std.Malformed { at: 0 } }
+    db
+}
+pub fn dump(db: Database) -> str {
+    let b = std.json.object();
+    db.tables.for_each(|k, t| { b.push(k, encode(t)) });
+    b.finish().encode()
+}
+test "roundtrip" {
+    let db = load("{\"_default\":{\"4\":{\"x\":1}}}")?;
+    assert dump(db) == "{\"_default\":{\"4\":{\"x\":1}}}";
+}
+pub fn open(path: str) -> Database needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad } {
+    if std.sys.Fs.exists(path)? { let text = std.sys.Fs.read_text(path)?; if text.is_empty() { database() } else { load(text)? } } else { database() }
+}
+pub fn save(db: Database, path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, dump(db))? }
+pub fn table(db: Database, name: str) -> Table {
+    match db.tables.get_view(name) { .Some(t) => {
+        let copy = empty();
+        for d in t.docs { copy.docs.push(Document { id: d.id, data: d.data.clone() }) }
+        copy.next_id = t.next_id;
+        copy
+    }, .None => empty() }
+}
+pub fn put_table(mut db: Database, name: str, move t: Table) { db.tables.insert(name.clone(), t) }
+test "query and update" {
+    let t = empty();
+    let v = std.json.Value.parse("{\"x\":1,\"nested\":{\"y\":2}}")?;
+    assert insert(mut t, v) == 1;
+    assert search_eq(t, ["nested", "y"], std.json.Value.from_u64(2)).len() == 1;
+    assert update(mut t, 1, std.json.Value.parse("{\"x\":3}")?);
+    assert search_eq(t, ["x"], std.json.Value.from_u64(3)).len() == 1;
+}
+pub fn insert_explicit(mut t: Table, id: u64, data: std.json.Value) -> bool {
+    if get(t, id).is_some() { return false }
+    t.docs.push(Document { id: id, data: data.clone() });
+    t.next_id = 1;
+    for d in t.docs { if d.id >= t.next_id { t.next_id = d.id + 1 } }
+    true
+}
+pub fn insert_multiple(mut t: Table, docs: Vec<std.json.Value>) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in docs { ids.push(insert(mut t, d)) }
+    ids
+}
+pub fn search(t: Table, predicate: (std.json.Value) -> bool) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs { if predicate(d.data) { ids.push(d.id) } }
+    ids
+}
+pub fn drop_table(mut db: Database, name: str) { let _ = db.tables.remove(name) }
+pub fn drop_tables(mut db: Database) { db.tables = Map.new<str, Table>() }
+test "bulk and explicit" {
+    let t = empty();
+    let v = std.json.Value.from_u64(1);
+    assert insert_explicit(mut t, 7, v);
+    assert !insert_explicit(mut t, 7, v);
+    assert insert_multiple(mut t, [v.clone(), v.clone()]) == [8, 9];
+    assert search(t, |x| x == v).len() == 3;
+}
+test "file storage" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("tinydb-blood")?;
+        defer temp.close_quiet();
+        let path = temp.join("db.json")?;
+        let db = load("{\"a\":{\"1\":{\"x\":true}}}")?;
+        save(db, path)?;
+        let reopened = open(path)?;
+        assert dump(reopened) == dump(db);
+    }
+}
+test "upstream style empty and missing" {
+    let t = empty();
+    assert get(t, 1).is_none();
+    assert !remove(mut t, 1);
+    assert search_eq(t, ["missing"], std.json.Value.from_u64(1)).is_empty();
+    assert encode(t).encode() == "{}";
+}
+test "upstream style tables" {
+    let db = database();
+    let a = empty();
+    let b = empty();
+    let v = std.json.Value.parse("{\"x\":1}")?;
+    assert insert(mut a, v) == 1;
+    assert insert(mut b, v) == 1;
+    put_table(mut db, "a", a);
+    put_table(mut db, "b", b);
+    assert table(db, "a").docs.len() == 1;
+    drop_table(mut db, "a");
+    assert table(db, "a").docs.is_empty();
+    assert table(db, "b").docs.len() == 1;
+    drop_tables(mut db);
+    assert dump(db) == "{}";
+}
+
+test "table snapshot preserves next id after deletion" {
+    let db = database();
+    let t = empty();
+    let v = std.json.Value.parse("{}")?;
+    assert insert(mut t, v) == 1;
+    assert insert(mut t, v) == 2;
+    assert remove(mut t, 2);
+    put_table(mut db, "a", t);
+    let a = table(db, "a");
+    assert insert(mut a, v) == 3;
+}
+test "explicit id resets allocator" {
+    let t = empty();
+    let v = std.json.Value.parse("{}")?;
+    assert insert_explicit(mut t, 10, v);
+    assert remove(mut t, 10);
+    assert insert_explicit(mut t, 2, v);
+    assert insert(mut t, v) == 3;
+}
+test "merge preserves untouched fields and missing paths" {
+    let t = empty();
+    let v = std.json.Value.parse("{\"a\":1,\"b\":2}")?;
+    assert insert(mut t, v) == 1;
+    assert update(mut t, 1, std.json.Value.parse("{\"a\":3}")?);
+    assert search_eq(t, ["b"], std.json.Value.from_u64(2)) == [1];
+    assert search_eq(t, ["a", "missing"], std.json.Value.from_u64(3)).is_empty();
+    assert !update(mut t, 99, v);
+    assert !replace(mut t, 99, v);
+}
+
+pub fn count(t: Table, predicate: (std.json.Value) -> bool) -> u64 { search(t, predicate).len() }
+pub fn contains(t: Table, id: u64) -> bool { get(t, id).is_some() }
+pub fn all(t: Table) -> Vec<Document> {
+    let out: Vec<Document> = [];
+    for d in t.docs { out.push(Document { id: d.id, data: d.data.clone() }) }
+    out
+}
+pub fn upsert(mut t: Table, fields: std.json.Value, predicate: (std.json.Value) -> bool) -> Vec<u64> {
+    let ids = search(t, predicate);
+    if ids.is_empty() { return [insert(mut t, fields)] }
+    for id in ids { let _ = update(mut t, id, fields) }
+    ids
+}
+pub fn remove_where(mut t: Table, predicate: (std.json.Value) -> bool) -> Vec<u64> {
+    let ids = search(t, predicate);
+    for id in ids { let _ = remove(mut t, id) }
+    ids
+}
+pub fn update_where(mut t: Table, fields: std.json.Value, predicate: (std.json.Value) -> bool) -> Vec<u64> {
+    let ids = search(t, predicate);
+    for id in ids { let _ = update(mut t, id, fields) }
+    ids
+}
+pub fn search_exists(t: Table, path: Vec<str>) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs { if path_get(d.data, path).is_some() { ids.push(d.id) } }
+    ids
+}
+test "upsert inserts then updates all matches" {
+    let t = empty();
+    let a = std.json.Value.parse("{\"x\":1}")?;
+    assert upsert(mut t, a, |v| v == a) == [1];
+    assert insert(mut t, a) == 2;
+    let b = std.json.Value.parse("{\"y\":2}")?;
+    assert upsert(mut t, b, |v| v == a) == [1, 2];
+    assert search_exists(t, ["y"]) == [1, 2];
+    assert all(t).len() == 2;
+    assert contains(t, 2);
+}
+test "bulk predicate mutation" {
+    let t = empty();
+    let a = std.json.Value.parse("{\"x\":1}")?;
+    let b = std.json.Value.parse("{\"x\":2}")?;
+    assert insert_multiple(mut t, [a.clone(), b.clone(), a.clone()]) == [1, 2, 3];
+    assert count(t, |v| v == a) == 2;
+    assert update_where(mut t, b, |v| v == a) == [1, 3];
+    assert remove_where(mut t, |v| v == b) == [1, 2, 3];
+    assert all(t).is_empty();
+    assert insert(mut t, a) == 4;
+}
+
+pub fn search_ne(t: Table, path: Vec<str>, value: std.json.Value) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs { match path_get(d.data, path) { .Some(v) => { if v != value { ids.push(d.id) } }, .None => {} } }
+    ids
+}
+pub fn search_one_of(t: Table, path: Vec<str>, values: Vec<std.json.Value>) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs { match path_get(d.data, path) { .Some(v) => { for candidate in values { if v == candidate { ids.push(d.id); break } } }, .None => {} } }
+    ids
+}
+pub fn search_array_any(t: Table, path: Vec<str>, values: Vec<std.json.Value>) -> Vec<u64> {
+    let ids: Vec<u64> = [];
+    for d in t.docs {
+        match path_get(d.data, path) {
+            .Some(v) => { match v { .List { items } => {
+                let found = false;
+                for i in 0..items.len() { for candidate in values { if items.get(i) == candidate { found = true } } }
+                if found { ids.push(d.id) }
+            }, _ => {} } }, .None => {}
+        }
+    }
+    ids
+}
+test "membership and missing inequality" {
+    let t = empty();
+    let _ = insert(mut t, std.json.Value.parse("{\"x\":1,\"tags\":[1,2]}")?);
+    let _ = insert(mut t, std.json.Value.parse("{\"x\":2,\"tags\":[3]}")?);
+    let _ = insert(mut t, std.json.Value.parse("{}")?);
+    let one = std.json.Value.from_u64(1);
+    assert search_ne(t, ["x"], one) == [2];
+    assert search_one_of(t, ["x"], [one.clone(), one.clone()]) == [1];
+    assert search_array_any(t, ["tags"], [one.clone()]) == [1];
+}
+
+test "overwrite shorter database and reject malformed input" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("tinydb-blood")?;
+        defer temp.close_quiet();
+        let path = temp.join("db.json")?;
+        let db = load("{\"a\":{\"1\":{\"long\":\"abcdefghijk\"}}}")?;
+        save(db, path)?;
+        save(database(), path)?;
+        assert std.sys.Fs.read_text(path)? == "{}";
+        std.sys.write_text(path, "{")?;
+        let result: Option<Database> = try open(path);
+        assert result.is_none();
+        assert std.sys.Fs.read_text(path)? == "{";
+    }
+}
